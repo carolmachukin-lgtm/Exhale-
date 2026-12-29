@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RoofGuard exposure dashboard</title>
+<meta name="claude:search" content="A prototype smart dashboard for roofers' wearable air sensors, using simulated data. Pick a worker, change temperature and material, and watch readings, short-term forecasts, safety alerts and an exposure log in a dark monitoring layout.">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{box-sizing:border-box;color-scheme:dark;--bg:#0c141c;--panel:#14202b;--line:#263747;--text:#e8eef2;--mute:#91a5b5;--ok:#4fc3a1;--warn:#f2b441;--bad:#ff6257;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 Barlow,system-ui,sans-serif;display:grid;grid-template-columns:240px 1fr;min-height:100vh}
+aside{border-right:1px solid var(--line);padding:16px}main{padding:16px;min-width:0}
+h1{font-size:22px;margin:0 0 16px}h2{font-size:16px;margin:0 0 8px}
+button,select{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 10px;cursor:pointer}
+button[aria-pressed=true]{border-color:var(--text)}
+.w{display:flex;justify-content:space-between;width:100%;margin-bottom:6px;text-align:left}
+.ctl{display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-bottom:14px}
+.p{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+.v{font-size:30px;font-weight:700}small{color:var(--mute)}svg{width:100%;height:56px;display:block}
+.alert{border-left:4px solid;padding:8px 12px;margin-bottom:8px;background:var(--panel)}
+.scroll{overflow-x:auto}input:not([type=range]){font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 10px;max-width:100%}
+.donut{width:150px;height:150px;border-radius:50%;margin:8px auto;-webkit-mask:radial-gradient(transparent 46px,#000 47px);mask:radial-gradient(transparent 46px,#000 47px)}
+.bar{display:grid;grid-template-columns:minmax(0,1fr) 1fr 44px;gap:8px;align-items:center;margin:5px 0}.bar i{display:block;height:10px;border-radius:3px}table{width:100%;border-collapse:collapse}td,th{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+@media(max-width:700px){body{grid-template-columns:1fr}aside{border:0}}
+</style></head><body>
+<aside><h1>Exhale</h1><nav><button class="w" id="nd" aria-pressed="true">Dashboard</button><button class="w" id="nc" aria-pressed="false">Crew</button><button class="w" id="na" aria-pressed="false">Smart safety alerts</button><button class="w" id="nf" aria-pressed="false">Short-term forecast</button><button class="w" id="nl" aria-pressed="false">Compliance log</button></nav><h2>Crew on roof</h2><div id="crew"></div><small>Simulated data. Not for real safety decisions.</small></aside>
+<main>
+<div class="ctl"><label>Project <input id="pn" value="Sample roofing project"></label><label>Location <input id="pl" placeholder="City or site address"></label></div>
+<div class="ctl">
+<label>Material <select id="mat"></select></label>
+<label>Air temp <input type="range" id="temp" min="50" max="110" value="88"> <b id="tv"></b></label>
+
+</div>
+<div id="dash"></div>
+<div id="al" hidden></div><div id="fp" hidden></div><div id="cl" hidden></div>
+<div id="set" class="p" style="margin-top:14px"></div>
+<div id="crewView" hidden><h2 id="who"></h2>
+<div id="alerts" aria-live="polite"></div>
+<div class="grid" id="cards"></div>
+
+<div class="p"><h2>Exposure log, this session</h2><div class="scroll"><table id="log"></table></div>
+<p><button id="copy">Copy log as CSV</button> <small id="msg">Session averages are not 8-hour TWAs.</small></p></div>
+</div></main>
+<script>
+// name, unit, screening limit, baseline, basis
+const A=[
+['Total VOCs','ppm',10,1.2,'screening level, editable'],
+['Respirable particulate','µg/m³',500,40,'screening level, editable']];
+// multipliers per analyte
+const M={'Hot asphalt':[3,3],'Membrane adhesive':[6,1],'Tile cutting':[1,14],'Insulation tear-off':[1.5,6]};
+const W=[['Marcus R.',1.3,'Applicator'],['Devon T.',1,'Installer'],['Luis A.',.75,'Laborer'],['Jamal K.',.45,'Ground support']];
+const $=id=>document.getElementById(id);
+const E=[],TH=[],L=W.map(()=>A.map(()=>0));
+const lv=r=>r>=1?2:r>=.5?1:0;
+// one sample = one minute of a 7:00 AM, 8-hour shift
+const clock=m=>new Date(2000,0,1,7,m).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+function dose(i){return A.map((a,j)=>{const s=S[i][j],h=H[i][j].slice(-30),rate=h.reduce((x,y)=>x+y,0)/h.length,left=a[2]*480-s.sum,at=left<=0?0:s.n+Math.ceil(left/rate),end=(s.sum+rate*(480-s.n))/(a[2]*480);return{a,at,end,twa:s.sum/s.n,d:s.sum/(a[2]*480)}}).sort((x,y)=>y.end-x.end)[0]}
+const when=o=>o.d>=1?'Limit reached':o.end>=1?'By '+clock(o.at):'Not this shift';
+function doseTable(ids){return `<div class="p scroll" style="margin-bottom:14px"><h2>Cumulative dose projection, shift time ${clock(S[0][0].n)}</h2><table><tr><th>Worker<th>Top hazard<th>Average so far<th>Daily dose used<th>Hits 100%<th>Projected at 3:00 PM</tr>${ids.map(i=>{const o=dose(i);return`<tr><td>${W[i][0]}<td>${o.a[0]}<td>${f(o.twa)} ${o.a[1]}<td>${Math.round(o.d*100)}%<td style="color:${col(o.end)}">${when(o)}<td>${Math.round(o.end*100)}%</tr>`}).join('')}</table><small>Assumes the average rate of the last 30 minutes continues. Daily dose is the screening level held for 8 hours. Instant alerts still apply.</small></div>`}
+const avg=a=>a.reduce((x,y)=>x+y,0)/a.length,HZ=15;
+// Ridge regression: standardize, then solve (ZtZ + alpha*I)w = Zt(y - mean)
+function fitRidge(X,y,al){const d=X[0].length,mu=[],sd=[];for(let c=0;c<d;c++){const col=X.map(r=>r[c]),m=avg(col);mu.push(m);sd.push(Math.sqrt(avg(col.map(v=>(v-m)**2)))||1)}
+ const Z=X.map(r=>r.map((v,c)=>(v-mu[c])/sd[c])),ym=avg(y),G=[];
+ for(let a=0;a<d;a++){G.push([]);for(let b=0;b<d;b++)G[a].push(Z.reduce((s,r)=>s+r[a]*r[b],0)+(a===b?al:0));G[a].push(Z.reduce((s,r,k)=>s+r[a]*(y[k]-ym),0))}
+ for(let a=0;a<d;a++){let p=a;for(let r=a+1;r<d;r++)if(Math.abs(G[r][a])>Math.abs(G[p][a]))p=r;[G[a],G[p]]=[G[p],G[a]];for(let r=0;r<d;r++)if(r!==a){const q=G[r][a]/G[a][a];for(let c=a;c<=d;c++)G[r][c]-=q*G[a][c]}}
+ const w=G.map((r,a)=>r[d]/r[a]);
+ return x=>ym+x.reduce((s,v,c)=>s+w[c]*(v-mu[c])/sd[c],0)}
+// Features: current VOC, 3 lags, slope, particulate, temperature, temperature x VOC. Target: VOC 15 readings ahead.
+function ridge(i){const v=H[i][0],p=H[i][1],n=v.length,off=TH.length-n;
+ const row=k=>{const x=v[k],l3=v[k-3],t=TH[off+k];return[x,v[k-1],v[k-2],l3,(x-l3)/3,p[k],t,t*x]};
+ const X=[],y=[];for(let k=3;k+HZ<n;k++){X.push(row(k));y.push(v[k+HZ])}
+ if(X.length<30)return null;
+ const s=Math.floor(X.length*.8),pr=fitRidge(X.slice(0,s-HZ),y.slice(0,s-HZ),1),T=X.slice(s),yt=y.slice(s);
+ const mae=a=>avg(a.map((z,k)=>Math.abs(z-yt[k])));
+ return{next:fitRidge(X,y,1)(row(n-1)),m:mae(T.map(pr)),b:mae(T.map(r=>r[0]))}}
+function ridgeTable(ids){return `<div class="p scroll" style="margin-bottom:14px"><h2>Ridge regression forecast, 15 minutes ahead (Total VOCs)</h2><table><tr><th>Worker<th>Now<th>Ridge forecast<th>Trend line, 10 min<th>Ridge error<th>No-change error<th>Expected status</tr>${ids.map(i=>{const r=ridge(i),a=A[0],v=H[i][0].at(-1);return r?`<tr><td>${W[i][0]}<td>${f(v)}<td>${f(r.next)}<td>${f(forecast(H[i][0]))}<td>${f(r.m)}<td>${f(r.b)}<td style="color:${col(r.next/a[2])}">${tag(r.next/a[2])}</tr>`:`<tr><td>${W[i][0]}<td colspan="6">Collecting data</tr>`}).join('')}</table><small>Features: current and 3 previous readings, slope, particulate and temperature. Errors are mean absolute errors on the latest 20% of readings, tested after the training period. Trained on simulated data, so the numbers demonstrate the method only.</small></div>`}
+function fcTable(ids){return '<div class="p scroll" style="margin-bottom:14px"><h2>Short-term forecast</h2><table><tr><th>Worker<th>Hazard<th>Now<th>Forecast<th>Expected status</tr>'+ids.flatMap(i=>A.map((a,j)=>({i,a,v:H[i][j].at(-1),p:forecast(H[i][j])})).sort((x,y)=>y.p/y.a[2]-x.p/x.a[2]).slice(0,ids.length>1?1:3)).map(o=>`<tr><td>${W[o.i][0]}<td>${o.a[0]}<td>${f(o.v)} ${o.a[1]}<td>${f(o.p)} ${o.a[1]}<td style="color:${col(o.p/o.a[2])}">${tag(o.p/o.a[2])}</tr>`).join('')+'</table><small>Trend line projected 10 samples ahead (10 minutes of simulated shift).</small></div>'}
+function evTable(ids){const e=E.filter(x=>ids.includes(x.i)).slice(-8).reverse();return '<table><tr><th>Time<th>Worker<th>Hazard<th>Reading<th>Material<th>Likely contributors<th>Event</tr>'+(e.length?e.map(x=>`<tr><td>${x.t}<td>${W[x.i][0]}<td>${A[x.j][0]}<td>${f(x.x)} ${A[x.j][1]}<td>${x.m}<td>${C[x.m][x.j]}<td style="color:${x.l>1?'var(--bad)':'var(--warn)'}">${x.l>1?'Over limit':'Reached caution'}</tr>`).join(''):'<tr><td colspan="7">No threshold events yet.</tr>')+'</table>'}
+let cur=0;
+const H=W.map(()=>A.map(()=>[])),S=W.map(()=>A.map(()=>({sum:0,n:0,peak:0})));
+$('mat').innerHTML=Object.keys(M).map(k=>`<option>${k}</option>`).join('');
+function sample(){
+ if(S[0][0].n>=480)return;
+ const t=+$('temp').value,m=M[$('mat').value];TH.push(t);if(TH.length>120)TH.shift();
+ W.forEach((wk,i)=>A.forEach((a,j)=>{
+  const vapor=j===0?Math.max(.5,1+(t-75)/50):1;
+  const target=a[3]*m[j]*wk[1]*vapor*1.1;
+  const h=H[i][j],prev=h.length?h[h.length-1]:target;
+  const x=Math.max(0,prev*.7+target*.3+(Math.random()-.5)*target*.18);
+  h.push(x);if(h.length>120)h.shift();
+  const s=S[i][j];s.sum+=x;s.n++;s.peak=Math.max(s.peak,x);
+  const l=lv(x/a[2]);if(l>L[i][j])E.push({m:$('mat').value,t:new Date().toLocaleDateString()+' '+clock(S[0][0].n),i,j,x,l});L[i][j]=l;
+ }));
+}
+// least-squares trend over the last 12 samples, projected 10 ahead
+function forecast(h){
+ const y=h.slice(-12),n=y.length;if(n<3)return y[n-1];
+ const mx=(n-1)/2,my=y.reduce((a,b)=>a+b)/n;
+ let num=0,den=0;y.forEach((v,i)=>{num+=(i-mx)*(v-my);den+=(i-mx)**2});
+ return Math.max(0,my+num/den*(n-1-mx+10));
+}
+const col=r=>r>=1?'var(--bad)':r>=.5?'var(--warn)':'var(--ok)';
+const tag=r=>r>=1?'Over':r>=.5?'Caution':'OK';
+const f=v=>v<1?v.toFixed(3):v.toFixed(1);
+const worst=i=>Math.max(...A.map((a,j)=>H[i][j].at(-1)/a[2]));
+function advice(j,r){
+ const resp=j===0?'wear an organic vapor respirator and use dermal barrier wipes':'wear a P100 respirator and use wet methods or vacuum capture';
+ return r>=1?`Move upwind now, ${resp}. Likely source: ${ctr(j)}. Confirm with air sampling. Supervisor notified.`:`Rotate upwind or add ventilation. Be ready to ${resp}. Likely source: ${ctr(j)}.`;
+}
+function draw(){
+ $('tv').textContent=$('temp').value+' °F';
+ $('crew').innerHTML=W.map((w,i)=>`<button class="w" data-i="${i}" aria-pressed="${i===cur}"><span>${w[0]}</span><b style="color:${col(worst(i))}">${tag(worst(i))}</b></button>`).join('');
+ $('who').textContent=`${W[cur][0]}, ${W[cur][2].toLowerCase()}`;
+ const al=[];let cards='';
+ A.forEach((a,j)=>{
+  const h=H[cur][j].slice(-40),v=h.at(-1),p=forecast(h),r=v/a[2],top=Math.max(a[2]*1.1,...h);
+  const y=x=>54-x/top*52;
+  cards+=`<div class="p"><div>${a[0]}</div><div class="v" style="color:${col(r)}">${f(v)} <small>${a[1]}</small></div>
+  <svg viewBox="0 0 195 56" preserveAspectRatio="none" role="img" aria-label="${a[0]} trend"><line x1="0" x2="195" y1="${y(a[2])}" y2="${y(a[2])}" stroke="var(--bad)" stroke-dasharray="4 4"/><polyline fill="none" stroke="${col(r)}" stroke-width="2" points="${h.map((x,k)=>k*5+','+y(x)).join(' ')}"/></svg>
+  <small>Limit ${a[2]} (${a[4]}). Forecast ${f(p)}</small></div>`;
+  const e=Math.max(r,p/a[2]);
+  if(e>=.5)al.push([e,`<div class="alert" style="border-color:${col(e)}"><b>${a[0]}${r<.5?' rising':''}:</b> ${advice(j,r)}</div>`]);
+ });
+ $('cards').innerHTML=cards;
+ al.sort((a,b)=>b[0]-a[0]);
+ $('alerts').innerHTML=al.length?al.slice(0,3).map(x=>x[1]).join(''):'<div class="alert" style="border-color:var(--ok)">No extra PPE needed beyond the site baseline.</div>';
+ const st=W.map((w,i)=>worst(i));
+ const all=W.flatMap((w,i)=>A.map((a,j)=>H[i][j].at(-1)/a[2]));
+ const n=[all.filter(r=>r<.5).length,all.filter(r=>r>=.5&&r<1).length,all.filter(r=>r>=1).length],p1=n[0]/all.length*100,p2=p1+n[1]/all.length*100;
+ const top=A.map((a,j)=>[a[0],Math.max(...W.map((w,i)=>H[i][j].at(-1)/a[2]))]).sort((a,b)=>b[1]-a[1]);
+ $('dash').innerHTML=`<h2>Crew dashboard</h2><p><small>The wearable measures total VOCs and respirable particulate only. It cannot name chemicals. Likely contributors come from the material's SDS and need confirming with air sampling.</small></p><div class="grid">${[['Workers monitored',W.length,'var(--ok)'],['In caution',st.filter(r=>r>=.5&&r<1).length,'var(--warn)'],['Over a limit',st.filter(r=>r>=1).length,'var(--bad)'],['Temperature',$('temp').value+' °F','#4aa8ff']].map(x=>`<div class="p" style="border-left:4px solid ${x[2]}">${x[0]}<div class="v">${x[1]}</div></div>`).join('')}</div>
+ <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))"><div class="p"><h2>Exposure classification</h2><div class="donut" style="background:conic-gradient(var(--ok) 0 ${p1}%,var(--warn) 0 ${p2}%,var(--bad) 0)"></div><small>${all.length} current readings: ${n[0]} OK, ${n[1]} caution (50% of limit or more), ${n[2]} over</small></div><div class="p"><h2>Highest exposures, % of limit</h2>${top.map(t=>`<div class="bar"><span>${t[0]}</span><span><i style="width:${Math.min(100,t[1]*100)}%;background:${col(t[1])}"></i></span><span>${Math.round(t[1]*100)}%</span></div>`).join('')}</div></div><div class="p scroll"><table><tr><th>Worker<th>Task<th>Status<th>Highest reading<th>% of limit</tr>${W.map((w,i)=>{const p=A.map((a,j)=>H[i][j].at(-1)/a[2]),j=p.indexOf(st[i]);return`<tr><td><button data-i="${i}">${w[0]}</button><td>${w[2]}<td style="color:${col(st[i])}">${tag(st[i])}<td>${A[j][0]}<td>${Math.round(st[i]*100)}%</tr>`}).join('')}</table></div>`;
+ const ids=W.map((w,i)=>i);
+ $('al').innerHTML='<h2>Smart safety alerts</h2>'+ids.map(i=>{const o=dose(i);return o.end>=1?`<div class="alert" style="border-color:var(--bad)"><b>${W[i][0]}, ${o.a[0]} daily dose:</b> ${o.d>=1?'limit reached. Rotate off now.':'on pace to reach 100% by '+clock(o.at)+'. Plan rotation before then.'}</div>`:''}).join('')+(ids.map(i=>{const t=A.map((a,j)=>[Math.max(H[i][j].at(-1),forecast(H[i][j]))/a[2],j]).sort((x,y)=>y[0]-x[0])[0];return t[0]>=.5?`<div class="alert" style="border-color:${col(t[0])}"><b>${W[i][0]}, ${A[t[1]][0]}:</b> ${advice(t[1],H[i][t[1]].at(-1)/A[t[1]][2])}</div>`:''}).join('')||'<div class="alert" style="border-color:var(--ok)">No crew alerts right now.</div>');
+ $('fp').innerHTML=doseTable(ids)+ridgeTable(ids)+fcTable(ids);
+ $('cl').innerHTML='<div class="p scroll"><h2>Compliance log</h2>'+evTable(ids)+'<p><button data-copy="1">Copy full event log as CSV</button></p></div>';
+ $('log').innerHTML='<tr><th>Analyte<th>Average<th>Peak<th>Average, % of limit</tr>'+rows().map(r=>`<tr><td>${r[0]}<td>${r[1]}<td>${r[2]}<td style="color:${col(r[3]/100)}">${r[3]}%</tr>`).join('');
+}
+function rows(){return A.map((a,j)=>{const s=S[cur][j],av=s.sum/s.n;return[a[0],f(av),f(s.peak),Math.round(av/a[2]*100)]})}
+const P={nd:'dash',nc:'crewView',na:'al',nf:'fp',nl:'cl'};
+function go(n){$('set').hidden=n!=='nd';for(const k in P){$(P[k]).hidden=k!==n;$(k).setAttribute('aria-pressed',k===n)}}
+for(const k in P)$(k).onclick=()=>go(k);
+$('crew').onclick=$('dash').onclick=$('cl').onclick=e=>{const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.copy){const csv='time,worker,hazard,reading,unit,event,material,likely_contributors\n'+E.map(x=>[`"${x.t}"`,W[x.i][0],A[x.j][0],f(x.x),A[x.j][1],x.l>1?'over limit':'caution',x.m,`"${C[x.m][x.j]}"`].join(',')).join('\n');navigator.clipboard.writeText(csv).then(()=>b.textContent='Log copied',()=>b.textContent='Copying is blocked in this view');return}
+ cur=+b.dataset.i;go('nc');draw()};
+$('copy').onclick=async()=>{
+ const csv='worker,analyte,average,peak,percent_of_limit\n'+rows().map(r=>[W[cur][0],...r].join(',')).join('\n');
+ try{await navigator.clipboard.writeText(csv);$('msg').textContent='Log copied.'}catch(e){$('msg').textContent='Copying is blocked in this view.'}
+};
+['mat','temp'].forEach(id=>$(id).oninput=()=>draw());
+const store=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}},read=k=>{try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}};
+const saved=read('cfg');
+const C={'Hot asphalt':['Benzene, toluene, xylene, PAH vapors','Asphalt fume particulate with PAHs'],'Membrane adhesive':['Toluene, xylene and other solvents','Minor'],'Tile cutting':['Minimal','Respirable crystalline silica'],'Insulation tear-off':['Binder and blowing-agent VOCs, formaldehyde','Insulation fibers and silica dust']};
+Object.assign(C,read('ctr')||{});
+const ctr=j=>C[$('mat').value][j];
+if(saved&&saved.lim.length===A.length){saved.lim.forEach((v,j)=>{if(v!==A[j][2]){A[j][2]=v;A[j][4]='custom'}});Object.assign(M,saved.m)}
+function settings(){
+ const m=$('mat').value,sds=read('sds')||{};
+ $('set').innerHTML=`<h2>Limits and material factors</h2><small>Starting values are defaults. Change them to match the safety data sheet (SDS) and your site. Factors are relative emission strength (1 = baseline).</small><p><label>SDS reference for ${m} <input id="sds"></label></p><p><label>Likely VOC contributors <input id="c0"></label> <label>Likely particulate contributors <input id="c1"></label></p><div class="scroll"><table><tr><th>Hazard<th>Unit<th>Limit<th>Factor for ${m}</tr>${A.map((a,j)=>`<tr><td>${a[0]}<td>${a[1]}<td><input type="number" min="0" step="any" data-l="${j}" value="${a[2]}" aria-label="${a[0]} limit" style="width:90px"><td><input type="number" min="0" step="any" data-m="${j}" value="${M[m][j]}" aria-label="${a[0]} factor" style="width:90px"></tr>`).join('')}</table></div><p><button id="rs">Restore defaults</button></p>`;
+ $('sds').value=sds[m]||'';
+ [0,1].forEach(j=>{const el=$('c'+j);el.value=C[m][j];el.oninput=()=>{C[m][j]=el.value;store('ctr',JSON.stringify(C));draw()}});
+ $('sds').oninput=()=>{sds[m]=$('sds').value;store('sds',JSON.stringify(sds))};
+ $('rs').onclick=()=>{try{localStorage.removeItem('cfg')}catch(e){}location.reload()};
+}
+$('set').onchange=e=>{const d=e.target.dataset,v=parseFloat(e.target.value);if(!(v>0))return settings();
+ if(d.l){A[d.l][2]=v;A[d.l][4]='custom'}else if(d.m)M[$('mat').value][d.m]=v;else return;
+ store('cfg',JSON.stringify({lim:A.map(a=>a[2]),m:M}));draw()};
+$('mat').addEventListener('change',settings);settings();
+['pn','pl'].forEach(id=>{try{const v=localStorage.getItem(id);if(v!==null)$(id).value=v}catch(e){}$(id).oninput=()=>{try{localStorage.setItem(id,$(id).value)}catch(e){}}});
+for(let i=0;i<100;i++)sample();draw();
+setInterval(()=>{sample();draw()},2000);
+</script></body></html>
